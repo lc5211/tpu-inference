@@ -48,6 +48,7 @@ from tpu_inference.layers.jax.embed import JaxEmbed
 from tpu_inference.layers.jax.linear import JaxEinsum, JaxLinear, JaxLmHead
 from tpu_inference.layers.jax.norm import JaxRmsNorm
 from tpu_inference.layers.jax.pp_utils import PPMissingLayer
+from tpu_inference.layers.jax.quantization.unquantized import UnquantizedConfig
 from tpu_inference.layers.jax.rope_interface import (
     get_rope_scaling,
     get_rope_theta,
@@ -118,7 +119,10 @@ def _validate_dense_zero_tim_config(
     backbone_axes: qwen3_layers.CanonicalAxisSpec,
 ) -> tuple[int, int, str | None, int]:
     """Fails fast on any unsupported vLLM/Qwen3 feature or geometry."""
-    if vllm_config.quant_config is not None:
+    if (
+        vllm_config.quant_config is not None
+        and not isinstance(vllm_config.quant_config, UnquantizedConfig)
+    ):
         raise ValueError(
             "Qwen3ZeroTIMForCausalLM does not support quantized weights;"
             f" got quant_config={vllm_config.quant_config}."
