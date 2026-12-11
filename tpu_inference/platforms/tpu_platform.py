@@ -237,6 +237,8 @@ class TpuPlatform(Platform):
         "SKIP_MAMBA_SCHEDULER_BLOCKS",
         "USE_FULL_KVCACHE_FOR_SLIDING_WINDOW",
         "TPU_MESH_ATTN_DP_RING",
+        "ZERO_TIM",
+        "ZERO_TIM_VIRTUAL_TP_SHARDS",
     ]
 
     @classmethod

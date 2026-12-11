@@ -2112,6 +2112,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         # the standard execute path: it skips vLLM's num_tokens-requiring MoE
         # sequence-parallel DP-metadata path, which this native runner does not use.
         with self.maybe_forbid_compile, \
+             jax.set_mesh(self.mesh), \
              set_forward_context(None, self.vllm_config), \
              self.maybe_get_kv_connector_output(
                  scheduler_output) as kv_connector_output:

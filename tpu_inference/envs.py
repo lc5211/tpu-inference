@@ -114,6 +114,8 @@ if TYPE_CHECKING:
     TPU_MOE_LOWTOK: bool = False
     TPU_MOE_LOWTOK_MAX_TOKENS: int = 128
     TPU_MOE_TOPK_WEIGHTS_FLOAT32: bool = False
+    ZERO_TIM: bool = False
+    ZERO_TIM_VIRTUAL_TP_SHARDS: int | None = None
 
 
 def env_with_choices(
@@ -728,6 +730,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_TOPK_WEIGHTS_FLOAT32":
     lambda: (env_bool("TPU_MOE_TOPK_WEIGHTS_FLOAT32", default=False)
              () or env_bool("MOE_TOPK_WEIGHTS_FLOAT32", default=False)()),
+    # Enable Zero-TIM (Training-Inference Mismatch) canonical Qwen3/Qwen3MoE
+    # models, Zero-TIM Batched RPA attention, and canonical log-softmax.
+    "ZERO_TIM":
+    env_bool("ZERO_TIM", default=False),
+    # Optional virtual TP shard count for contract-parallel reductions when
+    # sampler TP differs from trainer TP under ZERO_TIM=1.
+    "ZERO_TIM_VIRTUAL_TP_SHARDS":
+    lambda: int(v) if (v := os.getenv("ZERO_TIM_VIRTUAL_TP_SHARDS")) else None,
 }
 
 

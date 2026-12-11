@@ -112,6 +112,25 @@ def _get_model_architecture(config: PretrainedConfig) -> nnx.Module:
     _MODEL_REGISTRY["DFlashDraftModel"] = DFlashForCausalLM
 
     architectures = getattr(config, "architectures", [])
+    if envs.ZERO_TIM:
+        for arch in architectures:
+            if arch == "Qwen3ForCausalLM":
+                from tpu_inference.models.jax.qwen3_zero_tim import (
+                    Qwen3ZeroTIMForCausalLM,
+                )
+                logger.info(
+                    "ZERO_TIM=1: routing %s to Qwen3ZeroTIMForCausalLM", arch
+                )
+                return Qwen3ZeroTIMForCausalLM
+            if arch == "Qwen3MoeForCausalLM":
+                from tpu_inference.models.jax.qwen3_moe_zero_tim import (
+                    Qwen3MoeZeroTIMForCausalLM,
+                )
+                logger.info(
+                    "ZERO_TIM=1: routing %s to Qwen3MoeZeroTIMForCausalLM",
+                    arch,
+                )
+                return Qwen3MoeZeroTIMForCausalLM
     for arch in architectures:
         if arch in _MODEL_REGISTRY:
             return _MODEL_REGISTRY[arch]
@@ -710,6 +729,10 @@ def get_model(
         "Loading model with MODEL_IMPL_TYPE=%s",
         envs.DRAFT_MODEL_IMPL_TYPE if is_draft_model else envs.MODEL_IMPL_TYPE)
     impl = resolve_model_impl_type(vllm_config, is_draft_model)
+    if envs.ZERO_TIM and not is_draft_model and impl != "flax_nnx":
+        raise ValueError(
+            f"ZERO_TIM=1 requires MODEL_IMPL_TYPE='flax_nnx' (or 'auto'), got {impl!r}."
+        )
 
     match impl:
         case "flax_nnx":
@@ -809,6 +832,11 @@ def resolve_model_architecture(vllm_config: VllmConfig,
         f"Expected exactly one architecture, got {len(architectures)}: "
         f"{architectures}")
     arch = architectures[0]
+    if envs.ZERO_TIM and not is_draft_model and arch in (
+            "Qwen3ForCausalLM",
+            "Qwen3MoeForCausalLM",
+    ):
+        return "flax_nnx"
     impl = "vllm" if arch in _VLLM_PREFERRED_ARCHITECTURES else "flax_nnx"
     if impl == "flax_nnx" and not is_draft_model:
         # A registered class may decline this configuration (for example a

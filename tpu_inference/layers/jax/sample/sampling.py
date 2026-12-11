@@ -546,7 +546,41 @@ def sample(
     return next_tokens, ret_logits
 
 
+def _canonical_compute_logprobs(logits: jax.Array) -> jax.Array:
+    """Canonical `VOCAB_TILE=1024` log-softmax for ZERO_TIM=1 (Path A)."""
+    try:
+        from tunix.experimental.zero_tim_kernel import mesh as zero_tim_mesh
+        from tunix.experimental.zero_tim_kernel import qwen3_layers
+    except ImportError as exc:
+        raise ImportError(
+            "ZERO_TIM=1 requires `tunix.experimental.zero_tim_kernel` for "
+            "canonical log-softmax."
+        ) from exc
+
+    active_mesh = zero_tim_mesh.active_mesh()
+    axes = qwen3_layers.CanonicalAxisSpec.from_tpu_inference_axes(
+        active_mesh,
+        tp_axes=ShardingAxisName.ATTN_HEAD,
+        data_axes=ShardingAxisName.ATTN_DATA,
+        ep_axes=ShardingAxisName.EXPERT,
+        vocab_axes=ShardingAxisName.ATTN_HEAD,
+        virtual_tp_shards=envs.ZERO_TIM_VIRTUAL_TP_SHARDS,
+    )
+    _, dp_size = axes.resolve_data_axes()
+    m = int(logits.shape[0])
+    sharded_rows = dp_size > 1 and (m % dp_size == 0)
+    interpret = jax.default_backend() != "tpu"
+    return qwen3_layers.canon_log_softmax_2d(
+        logits,
+        axes=axes,
+        interpret=interpret,
+        sharded_rows=sharded_rows,
+    )
+
+
 def compute_logprobs(logits: jax.Array) -> jax.Array:
+    if envs.ZERO_TIM:
+        return _canonical_compute_logprobs(logits)
     return jax.nn.log_softmax(logits, axis=-1)
 
 
