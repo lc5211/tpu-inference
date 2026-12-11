@@ -189,6 +189,48 @@ class TestTPUDualBlockPool:
         pool_attn.evict_blocks.assert_called_once_with({5, 20})
         pool_mamba.evict_blocks.assert_not_called()
 
+    def test_unmaterialized_blocks_routing_and_new_step_starts(self):
+        pool_attn = BlockPool(num_gpu_blocks=10,
+                              enable_caching=True,
+                              hash_block_size=16)
+        pool_mamba = BlockPool(num_gpu_blocks=10,
+                               enable_caching=True,
+                               hash_block_size=16)
+        dual_pool = TPUDualBlockPool(pool_attn,
+                                     pool_mamba,
+                                     mamba_group_ids={1})
+
+        blk_attn = pool_attn.get_new_blocks(1)[0]
+        blk_mamba = pool_mamba.get_new_blocks(1)[0]
+        assert blk_attn.block_id == blk_mamba.block_id
+
+        req = Request(request_id="r-unmat",
+                      prompt_token_ids=list(range(16)),
+                      sampling_params=MagicMock(),
+                      pooling_params=None)
+        req.block_hashes = [BlockHash(b"h_unmat")]
+
+        pool_mamba.cache_full_blocks(request=req,
+                                     blocks=[blk_mamba],
+                                     num_cached_blocks=0,
+                                     num_full_blocks=1,
+                                     block_size=16,
+                                     kv_cache_group_id=1)
+        assert dual_pool.is_block_unmaterialized(blk_mamba) is True
+        assert dual_pool.is_block_unmaterialized(blk_attn) is False
+
+        pool_attn.cache_full_blocks(request=req,
+                                    blocks=[blk_attn],
+                                    num_cached_blocks=0,
+                                    num_full_blocks=1,
+                                    block_size=16,
+                                    kv_cache_group_id=0)
+        assert dual_pool.is_block_unmaterialized(blk_attn) is True
+
+        dual_pool.new_step_starts()
+        assert dual_pool.is_block_unmaterialized(blk_attn) is False
+        assert dual_pool.is_block_unmaterialized(blk_mamba) is False
+
 
 class TestMirrorMambaBlockPool:
     """Mirroring makes G mamba groups cost one block id, not G.
@@ -869,9 +911,9 @@ class TestTPUKVCacheManager:
         req1.num_computed_tokens = 32
         manager.free(req1)
 
-        # Advance step so MambaManager.cached_blocks_this_step is cleared, then
-        # verify follow-up request hits the cached prefix block and allocates
-        # the tail.
+        # Advance step so unmaterialized blocks from the prior step are cleared,
+        # then verify follow-up request hits the cached prefix block and
+        # allocates the tail.
         manager.coordinator.new_step_starts()
         req2 = Request(
             request_id="req-hit-2",
@@ -1019,3 +1061,58 @@ class TestTPUKVCacheManager:
             new_computed_blocks=computed_blocks) is not None
         manager.free(probe)
         manager.free(req)
+
+    def test_allocate_slots_defers_unmaterialized_mamba_hit(self):
+        from vllm.sampling_params import SamplingParams
+
+        install_hybrid_coordinator_hooks()
+        set_mamba_num_blocks(20)
+        cfg = _make_mock_hybrid_kv_cache_config(num_attn_blocks=50,
+                                                mamba_num_blocks=20,
+                                                block_size=16)
+        manager = TPUKVCacheManager(
+            kv_cache_config=cfg,
+            max_model_len=1024,
+            scheduler_block_size=16,
+            hash_block_size=16,
+            enable_caching=True,
+        )
+
+        req1 = Request(
+            request_id="req-same-step-1",
+            prompt_token_ids=list(range(32)),
+            sampling_params=SamplingParams(max_tokens=4),
+            pooling_params=None,
+        )
+        req1.block_hashes = [BlockHash(f"ss_{i}".encode()) for i in range(2)]
+        req1.status = RequestStatus.RUNNING
+        manager.new_step_starts()
+        assert manager.allocate_slots(request=req1,
+                                      num_new_tokens=16) is not None
+
+        req2 = Request(
+            request_id="req-same-step-2",
+            prompt_token_ids=list(range(32)),
+            sampling_params=SamplingParams(max_tokens=4),
+            pooling_params=None,
+        )
+        req2.block_hashes = [BlockHash(f"ss_{i}".encode()) for i in range(2)]
+        req2.status = RequestStatus.WAITING
+        computed_blocks, num_computed, *_ = manager.get_computed_blocks(req2)
+        assert num_computed == 16
+        assert manager.allocate_slots(
+            request=req2,
+            num_new_tokens=16,
+            num_new_computed_tokens=num_computed,
+            new_computed_blocks=computed_blocks,
+        ) is None
+
+        manager.new_step_starts()
+        assert manager.allocate_slots(
+            request=req2,
+            num_new_tokens=16,
+            num_new_computed_tokens=num_computed,
+            new_computed_blocks=computed_blocks,
+        ) is not None
+        manager.free(req2)
+        manager.free(req1)
