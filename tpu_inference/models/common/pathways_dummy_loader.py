@@ -53,19 +53,29 @@ def is_pathways_dummy_load() -> bool:
     return load_format in ("dummy", "pathways_dummy")
 
 
-@partial(jax.jit, static_argnames=("shape", "dtype"))
-def _generate_dummy_weights_kernel(
-    key: jax.Array,
+_DUMMY_WEIGHT_KERNELS: dict = {}
+
+
+def _get_dummy_weight_kernel(
     shape: tuple[int, ...],
     dtype: jnp.dtype,
-) -> jax.Array:
-    return jax.random.uniform(
-        key,
-        shape=shape,
-        dtype=dtype,
-        minval=_LOW,
-        maxval=_HIGH,
-    )
+    sharding: NamedSharding,
+):
+    key = (shape, jnp.dtype(dtype), sharding)
+    fn = _DUMMY_WEIGHT_KERNELS.get(key)
+    if fn is None:
+        fn = jax.jit(
+            lambda rng_key: jax.random.uniform(
+                rng_key,
+                shape=shape,
+                dtype=dtype,
+                minval=_LOW,
+                maxval=_HIGH,
+            ),
+            out_shardings=sharding,
+        )
+        _DUMMY_WEIGHT_KERNELS[key] = fn
+    return fn
 
 
 def create_dummy_weights_on_tpu(
@@ -78,8 +88,7 @@ def create_dummy_weights_on_tpu(
     The values are drawn uniformly from ``[_LOW, _HIGH]``.
     """
     key = jax.random.PRNGKey(_SEED)
-    tpu_array = _generate_dummy_weights_kernel(key, weight_shape, weight_dtype)
-    return jax.lax.with_sharding_constraint(tpu_array, sharding)
+    return _get_dummy_weight_kernel(weight_shape, weight_dtype, sharding)(key)
 
 
 def load_dummy_weights_jax(model, mesh: Mesh) -> None:
@@ -94,6 +103,8 @@ def load_dummy_weights_jax(model, mesh: Mesh) -> None:
             spec = spec.spec
         elif isinstance(spec, SingleDeviceSharding):
             spec = ()
+        elif isinstance(spec, tuple):
+            spec = PartitionSpec(*spec)
 
         sharding = NamedSharding(
             mesh, spec if isinstance(spec, PartitionSpec) else PartitionSpec())
