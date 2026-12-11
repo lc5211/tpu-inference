@@ -331,7 +331,7 @@ def rpa_kernel(
     attention_sink_hbm: jax.Array | None,
     *,
     cfgs: configs.RpaConfigs,
-    smem_prefetch: schedule.SmemPrefetch,
+    smem_prefetch: schedule.SmemPrefetch | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
   """Launches the Batched RPA attention Pallas kernel over `schedule_hbm`.
 
@@ -353,36 +353,28 @@ def rpa_kernel(
     `cfgs.serve.return_lse`.
   """
   return_lse = cfgs.serve.return_lse
+  schedule_smem_out_shape = schedule.RpaSchedule.create_shape_dtype(
+      cfgs
+  ).scratch_shapes()
 
-  def ragged_paged_attention_pipeline(
-      # Scalar prefetch.
+  def _run_pipeline_body(
       schedule_smem_ref: schedule.RpaSchedule,
-      # Inputs.
       schedule_hbm_ref: schedule.RpaSchedule,
       q_hbm_ref: jax.Ref,
       new_kv_hbm_ref: jax.Ref,
       kv_cache_hbm_ref: jax.Ref,
       lse_hbm_ref: jax.Ref | None,
       attention_sink_ref: jax.Ref | None,
-      prefetch_sem: jax.Ref,
-      # Outputs.
+      prefetch_sem: jax.Ref | None,
       o_hbm_ref: jax.Ref,
-      o_kv_cache_hbm_ref: jax.Ref,
-      o_lse_hbm_ref: jax.Ref | None,
-      o_schedule_smem_ref: schedule.RpaSchedule,
+      actual_steps: jax.Array,
   ):
-    # The aliased outputs are the same buffers as their inputs.
-    del o_kv_cache_hbm_ref, o_lse_hbm_ref, o_schedule_smem_ref
-
     q_alloc, kv_cache_alloc, o_alloc, lse_alloc = memory_ref.create_allocs(
         kv_cache_hbm_ref, q_hbm_ref, lse_hbm_ref, cfgs
     )
 
     max_steps_ub = schedule.RpaSchedule.max_steps_ub(cfgs)
     assert max_steps_ub % schedule.RpaSchedule.DMA_STEP_ALIGN == 0
-    # Set by `smem_prefetch_start` with a scalar store, so it is valid before
-    # the prefetch DMAs are waited on.
-    actual_steps = schedule_smem_ref.actual_steps[0]
 
     @pl.with_scoped(
         final_allocs=(q_alloc, kv_cache_alloc, o_alloc, lse_alloc),
@@ -463,27 +455,29 @@ def rpa_kernel(
             post_init_fn=lambda: post_init(is_first),
         )
 
-      # Wait for the DMAs issued by `smem_prefetch_start` before this kernel
-      # started, so by now they should have landed.
-      @pl.when(actual_steps > 0)
-      def _():
-        for copy in schedule.smem_prefetch_copies(
-            schedule_hbm_ref,
-            schedule_smem_ref,
-            prefetch_sem,
-            actual_steps=actual_steps,
-        ):
-          copy.wait()
+      if prefetch_sem is not None:
+        @pl.when(actual_steps > 0)
+        def _():
+          for copy in schedule.smem_prefetch_copies(
+              schedule_hbm_ref,
+              schedule_smem_ref,
+              prefetch_sem,
+              actual_steps=actual_steps,
+          ):
+            copy.wait()
 
       @pl.loop(0, pl.cdiv(actual_steps, max_steps_ub))
       def _(chunk_idx):
         start = chunk_idx * max_steps_ub
         size = jnp.minimum(max_steps_ub, actual_steps - start)
 
-        # Chunk 0 was prefetched into `schedule_smem_ref` by
-        # `smem_prefetch_start`; later chunks are DMA'd into it in place.
-        @pl.when(chunk_idx > 0)
-        def _():
+        if prefetch_sem is not None:
+          @pl.when(chunk_idx > 0)
+          def _():
+            schedule_smem_ref.read_chunk_from_hbm(
+                schedule_hbm_ref, start, size, dma_sem
+            )
+        else:
           schedule_smem_ref.read_chunk_from_hbm(
               schedule_hbm_ref, start, size, dma_sem
           )
@@ -492,13 +486,128 @@ def rpa_kernel(
 
     _run()
 
+  if smem_prefetch is None:
+    def ragged_paged_attention_pipeline_scratch(
+        schedule_hbm_ref: schedule.RpaSchedule,
+        q_hbm_ref: jax.Ref,
+        new_kv_hbm_ref: jax.Ref,
+        kv_cache_hbm_ref: jax.Ref,
+        lse_hbm_ref: jax.Ref | None,
+        attention_sink_ref: jax.Ref | None,
+        o_hbm_ref: jax.Ref,
+        o_kv_cache_hbm_ref: jax.Ref,
+        o_lse_hbm_ref: jax.Ref | None,
+        schedule_smem_ref: schedule.RpaSchedule,
+    ):
+      del o_kv_cache_hbm_ref, o_lse_hbm_ref
+      actual_steps = schedule_hbm_ref.actual_steps[0]
+      _run_pipeline_body(
+          schedule_smem_ref,
+          schedule_hbm_ref,
+          q_hbm_ref,
+          new_kv_hbm_ref,
+          kv_cache_hbm_ref,
+          lse_hbm_ref,
+          attention_sink_ref,
+          None,
+          o_hbm_ref,
+          actual_steps,
+      )
+
+    out_shape = [
+        q_hbm,
+        kv_cache_hbm,
+        lse_hbm if return_lse else None,
+    ]
+    schedule_leaves = len(jax.tree_util.tree_leaves(schedule_hbm))
+    q_idx = schedule_leaves
+    input_output_aliases = {
+        q_idx: 0,
+        q_idx + 2: 1,
+    }
+    if return_lse:
+      input_output_aliases[q_idx + 3] = 2
+
+    o_out, kv_out, lse_out = pl.pallas_call(
+        ragged_paged_attention_pipeline_scratch,
+        out_shape=out_shape,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            in_specs=[
+                schedule_hbm.in_specs(),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM) if return_lse else None,
+                pl.BlockSpec(memory_space=pltpu.VMEM)
+                if attention_sink_hbm is not None
+                else None,
+            ],
+            out_specs=[
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM) if return_lse else None,
+            ],
+            scratch_shapes=[schedule_smem_out_shape],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=cfgs.vmem_limit_bytes,
+            disable_bounds_checks=True,
+            flags={
+                "XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True,
+            },
+        ),
+        input_output_aliases=input_output_aliases,
+        name=get_kernel_name(cfgs),
+        metadata=typing.cast(typing.Any, get_kernel_metadata(cfgs)),
+    )(
+        schedule_hbm,
+        q_hbm,
+        new_kv_hbm,
+        kv_cache_hbm,
+        lse_hbm if return_lse else None,
+        None
+        if attention_sink_hbm is None
+        else attention_sink_hbm.astype(cfgs.layout.softmax_dtype),
+    )
+    return o_out, kv_out, lse_out
+
+  def ragged_paged_attention_pipeline(
+      # Scalar prefetch.
+      schedule_smem_ref: schedule.RpaSchedule,
+      # Inputs.
+      schedule_hbm_ref: schedule.RpaSchedule,
+      q_hbm_ref: jax.Ref,
+      new_kv_hbm_ref: jax.Ref,
+      kv_cache_hbm_ref: jax.Ref,
+      lse_hbm_ref: jax.Ref | None,
+      attention_sink_ref: jax.Ref | None,
+      prefetch_sem: jax.Ref,
+      # Outputs.
+      o_hbm_ref: jax.Ref,
+      o_kv_cache_hbm_ref: jax.Ref,
+      o_lse_hbm_ref: jax.Ref | None,
+      o_schedule_smem_ref: schedule.RpaSchedule,
+  ):
+    del o_kv_cache_hbm_ref, o_lse_hbm_ref, o_schedule_smem_ref
+    actual_steps = schedule_smem_ref.actual_steps[0]
+    _run_pipeline_body(
+        schedule_smem_ref,
+        schedule_hbm_ref,
+        q_hbm_ref,
+        new_kv_hbm_ref,
+        kv_cache_hbm_ref,
+        lse_hbm_ref,
+        attention_sink_ref,
+        prefetch_sem,
+        o_hbm_ref,
+        actual_steps,
+    )
+
   # The SMEM schedule filled by `smem_prefetch_start` is a scalar prefetch
   # operand, used in place with no copy at kernel entry. It is aliased
   # input -> output because the kernel DMAs later schedule chunks into it.
   schedule_smem = smem_prefetch.schedule
-  schedule_smem_out_shape = schedule.RpaSchedule.create_shape_dtype(
-      cfgs
-  ).scratch_shapes()
   out_shape = [
       q_hbm,
       kv_cache_hbm,
